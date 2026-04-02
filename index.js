@@ -1,32 +1,19 @@
-import { config } from "dotenv";
 import { Telegraf } from "telegraf";
-import { Keypair, PublicKey } from "@solana/web3.js";
-import {
-  ER_VALIDATOR,
-  LoyalPrivateTransactionsClient,
-  MAGIC_CONTEXT_ID,
-  MAGIC_PROGRAM_ID,
-} from "@loyal-labs/private-transactions";
-
-const signer = Keypair.fromSecretKey(Uint8Array.from([...secretBytes]));
-const tokenMint = new PublicKey("<token-mint>");
-
-const client = await LoyalPrivateTransactionsClient.fromConfig({
-  signer,
-  baseRpcEndpoint: "https://api.devnet.solana.com",
-  // Mainnet: https://mainnet-tee.magicblock.app
-  // Devnet: https://tee.magicblock.app
-  ephemeralRpcEndpoint: "// Devnet: https://tee.magicblock.app",
-  ephemeralWsEndpoint: "wss://mainnet-tee.magicblock.app",
-});
+import { Keypair,PublicKey,Connection} from "@solana/web3.js";
+import {MAGIC_PROGRAM_ID, MAGIC_CONTEXT_ID } from "@loyal-labs/private-transactions";
 
 
+import { payToUsername ,initHelpers,connection,signer,signer_publicKey} from "./loyalsdkhelpers.js";
 
-config({
-    path: ".env"
-})
+console.log(`The publicKey retrieved is: `, signer_publicKey)
+const tokenMint = new PublicKey("4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU");
+
+const {client,signerTokenAccount} = await initHelpers()
 
 const bot = new Telegraf(process.env.BOT_TOKEN)
+console.log("Token Mint Address : ", tokenMint.toBase58())
+const balance = await connection.getTokenAccountBalance(signerTokenAccount, "confirmed")
+console.log("Token Account Balance: ",balance.value.amount)
 
 const users = []
 const paymentRequests = []
@@ -46,7 +33,6 @@ bot.command('help' , async (ctx) => {
         ctx.reply(`/${commands[index]} \n`);``
     }
 })
-
 
 bot.command('sendMessage', async(ctx) => {
     const args = ctx.message.text.split(' ');
@@ -69,7 +55,7 @@ bot.command('requestPayment', async(ctx) => {
    try {
     const args = ctx.message.text.split(' ');
     const targetUsername = args[1]?.replace('@', '')
-    const amount = args[2]
+    const amount = parseFloat(args[2])
     const memo = args.slice(3).join(' ');
 
     if (!targetUsername || !amount){
@@ -97,8 +83,8 @@ bot.command('requestPayment', async(ctx) => {
             parse_mode: 'Markdown',
             reply_markup: {
                 inline_keyboard: [[
-                    {text: 'Pay Now ✅', callback_data: 'pay_${requestId}'},
-                    {text: 'Decline ❌ ',callback_data: 'decline_${requestId}'}
+                    {text: 'Pay Now ✅', callback_data: `pay_${requestId}`},
+                    {text: 'Decline ❌ ',callback_data: `decline_${requestId}`}
                 ]]
             }
           }
@@ -111,13 +97,76 @@ bot.command('requestPayment', async(ctx) => {
    }
 })
 
+bot.on('callback_query',async (ctx) => {
+    const data = ctx.callbackQuery.data 
+
+    if (data.startsWith('pay_')){
+        const requestId = data.replace('pay_', '')
+        const request = paymentRequests[requestId]
+
+        if (!request) return ctx.answerCbQuery('Request not found')
+        if (request.status !== 'pending') return ctx.answerCbQuery('Request already handled')
+            
+        await payToUsername({
+           username:  request.from, 
+           tokenMint : tokenMint,
+           amount: request.amount,
+           user: signer.publicKey,
+           payer: signer.publicKey,
+           user_token_account: signerTokenAccount
+        })
+
+        request.status = 'paid',
+        await ctx.editMessageText(`Paid ${request.amount} USDC to @${request.to}`)
+        await bot.telegram.sendMessage(
+            users[request.from],
+            `@${request.to} paid your request of ${request.amount} USDC!`
+        )
+        await ctx.answerCbQuery('Payment sent')
+    }
+
+
+    if(data.startsWith('decline_')){
+        const requestId = data.replace('decline_','')
+        const request = paymentRequests[requestId]
+
+        if (!request) return ctx.answerCbQuery('Request not found')
+        if (request.status !== 'pending') return ctx.answerCbQuery('Request already handled')
+
+        request.status = 'declined',
+         await ctx.editMessageText(`User: ${request.from} declined your request of ${request.amount}`)
+        await bot.telegram.sendMessage(
+            users[request.from],
+            `Your request was declined`
+        )
+        await ctx.answerCbQuery('Request declined')
+    }
+})
+
 bot.command('pay', async(ctx) => {
     ctx.reply('Feature under development. Thanks for your patience');
 })
 
-
-
-
-bot.launch()
+try {
+    bot.launch()
+} catch (error) {
+    console.error("Error launching Bot: ",error)
+}
 console.log("Bot Started Succesfully..")
 
+bot.command('undelegate', async (ctx) => {
+    try {
+        await client.undelegateDeposit({ 
+            user: signer.publicKey, 
+            tokenMint, 
+            payer: signer.publicKey, 
+            sessionToken: null, 
+            magicProgram: MAGIC_PROGRAM_ID, 
+            magicContext: MAGIC_CONTEXT_ID 
+        });
+        ctx.reply('✅ Undelegated successfully!');
+    } catch (e) {
+        ctx.reply(`Error: ${e.message}`);
+        console.log(e);
+    }
+});
